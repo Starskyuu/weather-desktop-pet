@@ -15,6 +15,8 @@ internal sealed partial class PetWindow
     private readonly MenuItem followItem = new MenuItem { Header = "跟随实时天气", IsCheckable = true };
     private readonly MenuItem weatherStatus = new MenuItem { IsEnabled = false };
     private readonly MenuItem refreshItem = new MenuItem { Header = "立即刷新" };
+    private readonly MenuItem providerMenu = new MenuItem();
+    private readonly MenuItem sourceItem = new MenuItem();
     private CancellationTokenSource weatherRequest;
     private WeatherReading lastReading;
 
@@ -39,12 +41,8 @@ internal sealed partial class PetWindow
             preferences.FollowWeather = true;
             preferences.Save();
             UpdateModeChecks();
-            if (lastReading != null)
-            {
-                WeatherStyle? style = WeatherStyles.FromCode(lastReading.Code, lastReading.IsDay == 1);
-                if (style.HasValue)
-                    surface.SetStyle(style.Value);
-            }
+            if (lastReading != null && lastReading.Style.HasValue)
+                surface.SetStyle(lastReading.Style.Value);
             weatherTimer.Start();
             await RefreshWeather();
         };
@@ -52,11 +50,11 @@ internal sealed partial class PetWindow
         var cityItem = new MenuItem { Header = "设置天气城市…" };
         cityItem.Click += async (sender, args) =>
         {
-            var dialog = new WeatherCityDialog(preferences.City) { Owner = this };
+            var dialog = new WeatherCityDialog(preferences.ActiveCity ?? preferences.City, preferences.Provider) { Owner = this };
             if (dialog.ShowDialog() != true)
                 return;
 
-            preferences.City = dialog.SelectedCity;
+            preferences.SelectCity(dialog.SelectedCity);
             preferences.Save();
             lastReading = null;
             surface.SetStyle(preferences.ManualStyle);
@@ -72,11 +70,21 @@ internal sealed partial class PetWindow
             weatherTimer.Start();
             await RefreshWeather();
         };
-        var sourceItem = new MenuItem { Header = "天气数据 · Open-Meteo（CC BY 4.0）" };
-        sourceItem.Click += (sender, args) => Process.Start(new ProcessStartInfo("https://open-meteo.com/") { UseShellExecute = true });
+        foreach (var provider in new[] { WeatherProvider.OpenMeteo, WeatherProvider.Nmc })
+        {
+            var option = new MenuItem { Header = WeatherService.ProviderName(provider), IsCheckable = true, Tag = provider };
+            option.Click += async (sender, args) => await SelectWeatherProvider(provider);
+            providerMenu.Items.Add(option);
+        }
+        sourceItem.Click += (sender, args) =>
+        {
+            string website = preferences.Provider == WeatherProvider.Nmc ? "https://www.nmc.cn/" : "https://open-meteo.com/";
+            Process.Start(new ProcessStartInfo(website) { UseShellExecute = true });
+        };
 
         weatherMenu.Items.Add(followItem);
         weatherMenu.Items.Add(weatherStatus);
+        weatherMenu.Items.Add(providerMenu);
         weatherMenu.Items.Add(cityItem);
         weatherMenu.Items.Add(refreshItem);
         weatherMenu.Items.Add(new Separator());
@@ -123,13 +131,36 @@ internal sealed partial class PetWindow
             item.IsChecked = !automatic && (WeatherStyle)item.Tag == preferences.ManualStyle;
         followItem.IsChecked = automatic;
         refreshItem.IsEnabled = automatic && weatherRequest == null;
+        providerMenu.Header = "数据源 · " + WeatherService.ProviderName(preferences.Provider);
+        foreach (MenuItem item in providerMenu.Items)
+            item.IsChecked = (WeatherProvider)item.Tag == preferences.Provider;
+        sourceItem.Header = preferences.Provider == WeatherProvider.Nmc ? "天气数据 · 中央气象台官网" : "天气数据 · Open-Meteo（CC BY 4.0）";
         manualMenu.Icon = automatic ? null : new TextBlock { Text = "●" };
         weatherMenu.Icon = automatic ? new TextBlock { Text = "●" } : null;
     }
 
     private void SetWeatherStatus(string description)
     {
-        weatherStatus.Header = preferences.City.Name + " · " + description;
+        weatherStatus.Header = (preferences.ActiveCity ?? preferences.City).Name + " · " + description;
+    }
+
+    private async Task SelectWeatherProvider(WeatherProvider provider)
+    {
+        if (preferences.Provider == provider)
+        {
+            UpdateModeChecks();
+            return;
+        }
+
+        CancelWeatherRequest();
+        lastReading = null;
+        preferences.Provider = provider;
+        preferences.Save();
+        UpdateModeChecks();
+        if (preferences.FollowWeather)
+            await RefreshWeather();
+        else
+            SetWeatherStatus("未启用");
     }
 
     private void CancelWeatherRequest()
@@ -146,7 +177,8 @@ internal sealed partial class PetWindow
             return;
 
         CancelWeatherRequest();
-        var city = preferences.City;
+        var provider = preferences.Provider;
+        var city = preferences.ActiveCity;
         var request = new CancellationTokenSource();
         weatherRequest = request;
         refreshItem.IsEnabled = false;
@@ -154,28 +186,37 @@ internal sealed partial class PetWindow
 
         try
         {
-            WeatherReading reading = await WeatherService.CurrentAsync(city, request.Token);
+            if (city == null)
+            {
+                city = await NmcWeather.MatchCityAsync(preferences.City, request.Token);
+                if (weatherRequest != request)
+                    return;
+                if (city == null)
+                {
+                    SetWeatherStatus("中央气象台未匹配站点 · 请设置天气城市");
+                    return;
+                }
+
+                preferences.SelectCity(city);
+                preferences.Save();
+            }
+
+            WeatherReading reading = await WeatherService.CurrentAsync(city, provider, request.Token);
             if (weatherRequest != request)
                 return;
 
-            WeatherStyle? style = WeatherStyles.FromCode(reading.Code, reading.IsDay == 1);
-            if (!style.HasValue)
-            {
-                SetWeatherStatus("当前天气暂无对应造型");
-                return;
-            }
-
-            surface.SetStyle(style.Value);
+            if (reading.Style.HasValue)
+                surface.SetStyle(reading.Style.Value);
             lastReading = reading;
             string temperature = reading.Temperature.HasValue ? " · " + reading.Temperature.Value.ToString("0.#", CultureInfo.CurrentCulture) + " °C" : "";
-            SetWeatherStatus(WeatherStyles.Name(style.Value) + temperature + FormatTime(reading));
+            SetWeatherStatus(reading.Description + temperature + FormatTime(reading, provider));
         }
         catch (Exception error)
         {
             if (!WeatherService.IsRequestFailure(error))
                 throw;
             if (weatherRequest == request)
-                SetWeatherStatus(lastReading == null ? "天气暂不可用 · 保留当前样式" : "更新失败 · 上次" + FormatTime(lastReading));
+                SetWeatherStatus(lastReading == null ? "天气暂不可用 · 保留当前样式" : "更新失败 · 上次" + FormatTime(lastReading, provider));
         }
         finally
         {
@@ -188,10 +229,12 @@ internal sealed partial class PetWindow
         }
     }
 
-    private static string FormatTime(WeatherReading reading)
+    private static string FormatTime(WeatherReading reading, WeatherProvider provider)
     {
-        DateTime time;
-        return DateTime.TryParseExact(reading.LocalTime, "yyyy-MM-dd'T'HH:mm", CultureInfo.InvariantCulture,
-            DateTimeStyles.None, out time) ? time.ToString(" · HH:mm", CultureInfo.InvariantCulture) : "";
+        if (!reading.PublishedAt.HasValue)
+            return "";
+
+        string label = provider == WeatherProvider.Nmc ? "实况发布 " : "数据时刻 ";
+        return " · " + label + reading.PublishedAt.Value.ToString("MM-dd HH:mm", CultureInfo.InvariantCulture);
     }
 }

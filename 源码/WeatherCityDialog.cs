@@ -12,13 +12,15 @@ internal sealed class WeatherCityDialog : Window
     private readonly ListBox results = new ListBox { DisplayMemberPath = "Label", MinHeight = 172 };
     private readonly TextBlock status = new TextBlock { TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 8) };
     private readonly Button select = new Button { Content = "使用此城市", MinWidth = 95, MinHeight = 31, IsEnabled = false };
+    private readonly WeatherProvider provider;
     private CancellationTokenSource request;
 
     public WeatherCity SelectedCity { get; private set; }
 
-    public WeatherCityDialog(WeatherCity current)
+    public WeatherCityDialog(WeatherCity current, WeatherProvider provider)
     {
-        Title = "设置天气城市";
+        this.provider = provider;
+        Title = "设置天气城市 · " + WeatherService.ProviderName(provider);
         Width = 420;
         SizeToContent = SizeToContent.Height;
         ResizeMode = ResizeMode.NoResize;
@@ -33,7 +35,8 @@ internal sealed class WeatherCityDialog : Window
         searchRow.Children.Add(search);
         searchRow.Children.Add(query);
         AutomationProperties.SetName(query, "城市名称");
-        root.Children.Add(new TextBlock { Text = "输入城市名或邮编", Margin = new Thickness(0, 0, 0, 7) });
+        string prompt = provider == WeatherProvider.Nmc ? "输入城市或区县名称" : "输入城市名或邮编";
+        root.Children.Add(new TextBlock { Text = prompt, Margin = new Thickness(0, 0, 0, 7) });
         root.Children.Add(searchRow);
         root.Children.Add(status);
         root.Children.Add(results);
@@ -81,13 +84,14 @@ internal sealed class WeatherCityDialog : Window
 
         try
         {
-            WeatherCity[] cities = await WeatherService.FindCitiesAsync(name, active.Token);
+            WeatherCity[] cities = await WeatherService.FindCitiesAsync(name, provider, active.Token);
             if (request == active)
             {
                 results.ItemsSource = cities;
                 if (cities.Length > 0)
                     results.SelectedIndex = 0;
-                status.Text = cities.Length > 0 ? "请选择城市。" : "未找到城市，可试试拼音或邮编。";
+                string notFound = provider == WeatherProvider.Nmc ? "未找到站点，可试试区县名或拼音。" : "未找到城市，可试试拼音或邮编。";
+                status.Text = cities.Length > 0 ? "请选择城市。" : notFound;
             }
         }
         catch (Exception error)
