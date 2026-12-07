@@ -43,7 +43,7 @@ internal static class Program
 
 internal sealed partial class PetWindow : Window
 {
-    private const int DefaultSizePercent = 75;
+    private const int DefaultSizePercent = 50;
     private readonly PetSurface surface = new PetSurface();
     private NativePoint pressPosition;
     private NativeRect pressWindow;
